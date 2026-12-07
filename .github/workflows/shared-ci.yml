@@ -1,0 +1,210 @@
+# Shared CI for every project type. Each repo calls it from its own small ci.yml.
+# It finds which stacks are in the repo and only runs those.
+# The last job is named `ci`; in the calling repo the check shows as `ci / ci`.
+name: Shared CI
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      node: ${{ steps.find.outputs.node }}
+      dotnet: ${{ steps.find.outputs.dotnet }}
+      rust: ${{ steps.find.outputs.rust }}
+      rust_esp: ${{ steps.find.outputs.rust_esp }}
+      pio: ${{ steps.find.outputs.pio }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: find
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -f  # no glob expansion, so the patterns below reach `find` as written
+          # Folders to ignore while searching.
+          skip='-not -path */node_modules/* -not -path */target/* -not -path */.git/* -not -path */bin/* -not -path */obj/* -not -path */.pio/* -not -path */archive/*'
+          to_json() { sort -u | jq -R -s -c 'split("\n") | map(select(length > 0))'; }
+          dirs_of() { while read -r f; do dirname "$f"; done; }
+
+          # Node: one project per lock file (avoids running workspace members twice).
+          node=$(find . $skip \( -name package-lock.json -o -name pnpm-lock.yaml -o -name yarn.lock \) | dirs_of | to_json)
+
+          # .NET: solution folders if any, otherwise project folders.
+          sln=$(find . $skip \( -name '*.sln' -o -name '*.slnx' \) | dirs_of | to_json)
+          if [ "$sln" != "[]" ]; then dotnet="$sln"; else dotnet=$(find . $skip -name '*.csproj' | dirs_of | to_json); fi
+
+          # Rust: one project per Cargo.lock. ESP32 Rust (toolchain channel "esp") is split out.
+          rust_all=$(find . $skip -name Cargo.lock | dirs_of)
+          rust=""; rust_esp=""
+          for d in $rust_all; do
+            if grep -qs 'channel *= *"esp"' "$d/rust-toolchain.toml"; then rust_esp+="$d"$'\n'; else rust+="$d"$'\n'; fi
+          done
+          rust=$(printf '%s' "$rust" | to_json)
+          rust_esp=$(printf '%s' "$rust_esp" | to_json)
+
+          pio=$(find . $skip -name platformio.ini | dirs_of | to_json)
+
+          {
+            echo "node=$node"; echo "dotnet=$dotnet"; echo "rust=$rust"
+            echo "rust_esp=$rust_esp"; echo "pio=$pio"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  secrets:
+    name: secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Scan for passwords and keys (gitleaks)
+        run: docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.24.0 detect --source=/repo --redact --no-banner -v
+
+  node:
+    needs: detect
+    if: needs.detect.outputs.node != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJson(needs.detect.outputs.node) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install
+        run: |
+          corepack enable
+          if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile
+          elif [ -f yarn.lock ]; then yarn install --immutable || yarn install --frozen-lockfile
+          else npm ci; fi
+      - name: Lint, typecheck, test, build (whichever scripts exist)
+        run: |
+          pm=npm; [ -f pnpm-lock.yaml ] && pm=pnpm; [ -f yarn.lock ] && pm=yarn
+          has() { node -e "process.exit(require('./package.json').scripts?.['$1'] ? 0 : 1)"; }
+          for s in lint typecheck test build; do
+            if has "$s"; then echo "::group::$s"; CI=true $pm run "$s"; echo "::endgroup::"; fi
+          done
+
+  dotnet:
+    needs: detect
+    if: needs.detect.outputs.dotnet != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJson(needs.detect.outputs.dotnet) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+            10.0.x
+      - run: dotnet restore
+      - run: dotnet build --no-restore -c Release
+      - run: dotnet test --no-build -c Release
+
+  rust:
+    needs: detect
+    if: needs.detect.outputs.rust != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJson(needs.detect.outputs.rust) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.dir }}
+      - name: Tauri system libraries (only for Tauri apps)
+        run: |
+          conf=$(ls tauri.conf.json src-tauri/tauri.conf.json 2>/dev/null | head -1 || true)
+          if [ -n "$conf" ]; then
+            sudo apt-get update
+            sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+            # Tauri checks that the frontend build folder exists at compile time.
+            dist=$(jq -r '.build.frontendDist // .build.distDir // empty' "$conf")
+            case "$dist" in http*|"") ;; *) mkdir -p "$(dirname "$conf")/$dist" ;; esac
+          fi
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  rust-esp:
+    name: rust esp32
+    needs: detect
+    if: needs.detect.outputs.rust_esp != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJson(needs.detect.outputs.rust_esp) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: esp-rs/xtensa-toolchain@v1.5
+        with:
+          default: true
+          ldproxy: true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.dir }}
+      - run: cargo build --release
+
+  platformio:
+    name: esp32 platformio
+    needs: detect
+    if: needs.detect.outputs.pio != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJson(needs.detect.outputs.pio) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ hashFiles(format('{0}/platformio.ini', matrix.dir)) }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install --upgrade platformio
+      - run: pio run
+
+  ci:
+    name: ci
+    needs: [detect, secrets, node, dotnet, rust, rust-esp, platformio]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: All checks passed?
+        run: |
+          echo '${{ toJson(needs) }}' | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if echo '${{ toJson(needs) }}' | jq -e 'to_entries | any(.value.result == "failure" or .value.result == "cancelled")' > /dev/null; then
+            echo "One or more checks failed."; exit 1
+          fi

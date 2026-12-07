@@ -1,0 +1,104 @@
+# Shared deploy steps, called by each repo's deploy-staging.yml and by shared-release.yml.
+# Builds the Docker images on GitHub, sends them to the VPS over SSH, then runs `docker compose up`.
+#
+# Setup per repo (Settings > Secrets and variables > Actions):
+#   Secrets:   VPS_HOST, VPS_USER, VPS_SSH_KEY, VPS_PORT (optional, default 22)
+#   Variables: DEPLOY_PATH_STAGING, COMPOSE_FILE_STAGING, DEPLOY_PATH_PRODUCTION, COMPOSE_FILE_PRODUCTION
+# The calling repo passes those variables in as inputs. If they are empty, the deploy is skipped
+# (useful for firmware or libraries).
+# The server folder keeps its own .env file. It is never stored in Git.
+name: Shared deploy
+
+on:
+  workflow_call:
+    secrets:
+      VPS_HOST:
+        required: false
+      VPS_USER:
+        required: false
+      VPS_SSH_KEY:
+        required: false
+      VPS_PORT:
+        required: false
+    inputs:
+      environment:
+        description: staging or production
+        required: true
+        type: string
+      ref:
+        description: commit or tag to deploy
+        required: true
+        type: string
+      deploy_path:
+        description: folder on the VPS, e.g. /opt/<project>-prod
+        required: false
+        type: string
+        default: ''
+      compose_file:
+        description: compose file in the repo, e.g. docker-compose.prod.yml
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      DEPLOY_PATH: ${{ inputs.deploy_path }}
+      COMPOSE_FILE: ${{ inputs.compose_file }}
+    steps:
+      - name: Skip if this repo has no deploy set up
+        id: check
+        run: |
+          if [ -z "$DEPLOY_PATH" ] || [ -z "$COMPOSE_FILE" ]; then
+            echo "No deploy settings for ${{ inputs.environment }}. Skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.skip != 'true'
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Build images
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          # env_file entries in the compose file must be optional (required: false) for this step,
+          # because the real .env only exists on the server.
+          docker compose -f "$COMPOSE_FILE" build
+          docker compose -f "$COMPOSE_FILE" config --images | sort -u > images.txt
+          echo "Images:"; cat images.txt
+
+      - name: Send images and start on VPS
+        if: steps.check.outputs.skip != 'true'
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+        run: |
+          set -euo pipefail
+          KEY="$RUNNER_TEMP/deploy_key"
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY"; chmod 600 "$KEY"
+          PORT="${VPS_PORT:-22}"
+          OPTS=(-i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null)
+          TARGET="$VPS_USER@$VPS_HOST"
+
+          ssh "${OPTS[@]}" -p "$PORT" "$TARGET" "mkdir -p '$DEPLOY_PATH'"
+          scp "${OPTS[@]}" -P "$PORT" "$COMPOSE_FILE" "$TARGET:$DEPLOY_PATH/$(basename "$COMPOSE_FILE")"
+          # Only send images that were built here (skip public ones like postgres or redis).
+          built=$(while read -r img; do docker image inspect "$img" >/dev/null 2>&1 && echo "$img"; done < images.txt)
+          if [ -n "$built" ]; then
+            docker save $built | gzip -1 | ssh "${OPTS[@]}" -p "$PORT" "$TARGET" 'gunzip -c | docker load'
+          fi
+          ssh "${OPTS[@]}" -p "$PORT" "$TARGET" \
+            "cd '$DEPLOY_PATH' && docker compose -f '$(basename "$COMPOSE_FILE")' up -d --remove-orphans && docker image prune -f"
+          rm -f "$KEY"

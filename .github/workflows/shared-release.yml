@@ -1,0 +1,102 @@
+# Shared production release. Each repo calls it from its own small release.yml on a tag push.
+#   App:      git tag v1.2.0 && git push origin v1.2.0       -> GitHub Release + deploy to production
+#   Firmware: git tag fw-v1.2.0 && git push origin fw-v1.2.0 -> GitHub Release with the .bin files attached
+# Rollback: Actions > Release > open the run for the previous good tag > Re-run all jobs.
+name: Shared release
+
+on:
+  workflow_call:
+    inputs:
+      deploy_path:
+        required: false
+        type: string
+        default: ''
+      compose_file:
+        required: false
+        type: string
+        default: ''
+    secrets:
+      VPS_HOST:
+        required: false
+      VPS_USER:
+        required: false
+      VPS_SSH_KEY:
+        required: false
+      VPS_PORT:
+        required: false
+
+permissions:
+  contents: write
+  checks: read
+
+jobs:
+  # The tagged commit must be on main and must have passed the `ci / ci` check.
+  # Waits up to 20 minutes in case CI is still running.
+  ci-passed:
+    name: tag passed ci
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Tag is on main
+        run: |
+          git merge-base --is-ancestor "$SHA" origin/main \
+            || { echo "This tag is not on main. Merge the change first, then tag."; exit 1; }
+      - name: ci check passed
+        run: |
+          for i in $(seq 1 40); do
+            result=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
+              --jq '[.check_runs[] | select(.name == "ci / ci" or .name == "ci") | select(.status == "completed") | .conclusion] | first // "pending"')
+            echo "ci: $result"
+            case "$result" in
+              success) exit 0 ;;
+              pending) sleep 30 ;;
+              *) echo "CI did not pass on this commit. Not releasing."; exit 1 ;;
+            esac
+          done
+          echo "Timed out waiting for CI."; exit 1
+
+  release:
+    needs: ci-passed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build firmware files (fw-v* tags only)
+        if: startsWith(github.ref_name, 'fw-v')
+        run: |
+          set -euo pipefail
+          pip install --upgrade platformio
+          mkdir -p release-files
+          for ini in $(find . -name platformio.ini -not -path '*/.pio/*'); do
+            d=$(dirname "$ini")
+            (cd "$d" && pio run)
+            find "$d/.pio/build" -name firmware.bin | while read -r bin; do
+              env=$(basename "$(dirname "$bin")")
+              cp "$bin" "release-files/$(basename "$d")-$env-${{ github.ref_name }}.bin"
+            done
+          done
+          ls -la release-files
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=$(ls release-files/* 2>/dev/null || true)
+          gh release create "${{ github.ref_name }}" --generate-notes --verify-tag $files
+
+  production:
+    needs: release
+    if: startsWith(github.ref_name, 'v')
+    uses: C-Zero-Sdn-Bhd/.github/.github/workflows/shared-deploy.yml@main
+    with:
+      environment: production
+      ref: ${{ github.ref_name }}
+      deploy_path: ${{ inputs.deploy_path }}
+      compose_file: ${{ inputs.compose_file }}
+    secrets: inherit

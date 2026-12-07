@@ -1,0 +1,48 @@
+# Shared monthly report. Each repo calls it from its own small monthly-report.yml.
+# Posts last month's summary as an issue labelled `monthly-report`.
+name: Shared monthly report
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Build and post report
+        run: |
+          set -euo pipefail
+          start=$(date -u -d "$(date -u +%Y-%m-01) -1 month" +%Y-%m-%d)
+          end=$(date -u +%Y-%m-01)
+          month=$(date -u -d "$start" +"%B %Y")
+          range="$start..$end"
+          {
+            echo "## $month"
+            echo
+            echo "### Merged pull requests"
+            gh pr list -R "$REPO" --state merged --search "merged:$range" --limit 200 \
+              --json number,title,author --jq '.[] | "- #\(.number) \(.title) (\(.author.login))"' || true
+            echo
+            echo "### Releases"
+            gh release list -R "$REPO" --limit 50 --json tagName,publishedAt \
+              --jq ".[] | select(.publishedAt >= \"$start\" and .publishedAt < \"$end\") | \"- \(.tagName)\"" || true
+            echo
+            echo "### Closed issues"
+            gh issue list -R "$REPO" --state closed --search "closed:$range -label:monthly-report" --limit 200 \
+              --json number,title --jq '.[] | "- #\(.number) \(.title)"' || true
+            echo
+            echo "### Still open"
+            echo "- Pull requests: $(gh pr list -R "$REPO" --state open --json number --jq length)"
+            echo "- Issues: $(gh issue list -R "$REPO" --state open --search '-label:monthly-report' --json number --jq length)"
+          } > report.md
+          cat report.md
+          gh label create monthly-report -R "$REPO" --color BFD4F2 --description "Monthly summary" 2>/dev/null || true
+          gh issue create -R "$REPO" --title "Monthly report: $month" --label monthly-report --body-file report.md
