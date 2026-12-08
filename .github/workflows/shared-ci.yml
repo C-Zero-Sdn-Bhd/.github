@@ -194,6 +194,12 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install --upgrade platformio
+      # Real secrets files are never in Git; build against the example values instead.
+      - name: Use example secrets
+        run: |
+          find . -name '*.example' -path '*include*' | while read -r f; do
+            [ -f "${f%.example}" ] || cp "$f" "${f%.example}"
+          done
       - run: pio run
 
   ci:
