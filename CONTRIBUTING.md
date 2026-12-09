@@ -3,9 +3,9 @@
 ## Daily flow
 
 1. **Pick an issue** from the task board, or create one (Bug or Task template).
-2. **Make a branch from `main`** named after the issue:
+2. **Make a branch from `staging`** named after the issue:
    ```bash
-   git checkout main && git pull
+   git checkout staging && git pull
    git checkout -b feature/12-short-name     # new work
    git checkout -b fix/15-login-error        # bug fix
    ```
@@ -13,12 +13,12 @@
    - `feat: add done date to tickets`
    - `fix: recall fails on old browser tab`
    - `chore: update packages`, `docs: deploy steps`, `firmware: retry wifi on boot`
-4. **Push and open a pull request.** Fill in the template. Write `Closes #12` so the issue closes when merged.
+4. **Push and open a pull request into `staging`.** Fill in the template. Write `Closes #12` so the issue closes when merged.
 5. **CI runs, the other person reviews.** When CI is green and it is approved, click **Squash and merge**. The branch is deleted by itself.
-6. **Staging updates by itself.** Check it there.
-7. **Release to production** by pushing a version tag (`v1.2.0`). See the README.
+6. **The test site updates by itself.** Check it there.
+7. **Go live:** open a pull request from `staging` into `main` and merge it. Repos on the new release setup also need a version tag (`v1.2.0`). See the README.
 
-Nobody pushes straight to `main`, and nobody force pushes to `main`, ever. GitHub does not block it on our plan, so this is a team rule. Staging and production only deploy commits that passed CI, so a bad push will not go live, but it skips review.
+Nobody pushes straight to `main` or `staging`, and nobody force pushes, ever. GitHub does not block it on our plan, so this is a team rule. Staging and production only deploy commits that passed CI, so a bad push will not go live, but it skips review.
 
 ## Version numbers
 
