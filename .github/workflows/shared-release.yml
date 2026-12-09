@@ -40,7 +40,7 @@ jobs:
       REPO: ${{ github.repository }}
       SHA: ${{ github.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
       - name: Tag is on main
@@ -65,7 +65,7 @@ jobs:
     needs: ci-passed
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Build firmware files (fw-v* tags only)
         if: startsWith(github.ref_name, 'fw-v')

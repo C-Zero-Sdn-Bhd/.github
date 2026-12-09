@@ -19,7 +19,7 @@ jobs:
       rust_esp: ${{ steps.find.outputs.rust_esp }}
       pio: ${{ steps.find.outputs.pio }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - id: find
         shell: bash
         run: |
@@ -57,7 +57,7 @@ jobs:
     name: secret scan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
       - name: Scan for passwords and keys (gitleaks)
@@ -75,8 +75,8 @@ jobs:
       run:
         working-directory: ${{ matrix.dir }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
       - name: Install
@@ -105,8 +105,8 @@ jobs:
       run:
         working-directory: ${{ matrix.dir }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: |
             8.0.x
@@ -128,7 +128,7 @@ jobs:
       run:
         working-directory: ${{ matrix.dir }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -140,7 +140,7 @@ jobs:
           conf=$(ls tauri.conf.json src-tauri/tauri.conf.json 2>/dev/null | head -1 || true)
           if [ -n "$conf" ]; then
             sudo apt-get update
-            sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+            sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libudev-dev
             # Tauri checks that the frontend build folder exists at compile time.
             dist=$(jq -r '.build.frontendDist // .build.distDir // empty' "$conf")
             case "$dist" in http*|"") ;; *) mkdir -p "$(dirname "$conf")/$dist" ;; esac
@@ -162,7 +162,7 @@ jobs:
       run:
         working-directory: ${{ matrix.dir }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: esp-rs/xtensa-toolchain@v1.5
         with:
           default: true
@@ -185,12 +185,12 @@ jobs:
       run:
         working-directory: ${{ matrix.dir }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@v5
+      - uses: actions/cache@v5
         with:
           path: ~/.platformio
           key: pio-${{ hashFiles(format('{0}/platformio.ini', matrix.dir)) }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - run: pip install --upgrade platformio
