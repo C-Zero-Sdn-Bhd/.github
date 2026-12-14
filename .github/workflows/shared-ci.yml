@@ -1,216 +1,299 @@
 # Shared CI for every project type. Each repo calls it from its own small ci.yml.
-# It finds which stacks are in the repo and only runs those.
-# The last job is named `ci`; in the calling repo the check shows as `ci / ci`.
+#
+# Kept short on purpose (GitHub bills every job as at least one full minute):
+# - ONE job, named `ci`. In the calling repo the check shows as `ci / ci` (releases look for it).
+# - Only the projects this push or pull request changed are checked. Changes to .github/, docs/
+#   and *.md files check nothing. A manual run ("Run workflow") or a new branch checks everything.
+# - What is checked, per project:
+#     all repos  secret scan (gitleaks) of the new commits
+#     Node       install, `test` script if any, `build` script (or `typecheck` if there is no build)
+#     Go         go build ./...
+#     .NET       restore, build, test
+#     Rust       fmt, clippy, test (Tauri system libraries installed when needed)
+#     ESP32      cargo build --release (esp Rust) or pio run (PlatformIO)
+#   Lint is not run here; run it in your editor.
+# - The whole job stops after 20 minutes, so a stuck build can never burn hours.
 name: Shared CI
 
 on:
   workflow_call:
+    inputs:
+      check_all:
+        description: check every project, not only the ones that changed
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
-  detect:
+  ci:
+    name: ci
     runs-on: ubuntu-latest
-    outputs:
-      node: ${{ steps.find.outputs.node }}
-      dotnet: ${{ steps.find.outputs.dotnet }}
-      rust: ${{ steps.find.outputs.rust }}
-      rust_esp: ${{ steps.find.outputs.rust_esp }}
-      pio: ${{ steps.find.outputs.pio }}
-    steps:
-      - uses: actions/checkout@v5
-      - id: find
-        shell: bash
-        run: |
-          set -euo pipefail
-          set -f  # no glob expansion, so the patterns below reach `find` as written
-          # Folders to ignore while searching.
-          skip='-not -path */node_modules/* -not -path */target/* -not -path */.git/* -not -path */bin/* -not -path */obj/* -not -path */.pio/* -not -path */archive/*'
-          to_json() { sort -u | jq -R -s -c 'split("\n") | map(select(length > 0))'; }
-          dirs_of() { while read -r f; do dirname "$f"; done; }
-
-          # Node: one project per lock file (avoids running workspace members twice).
-          node=$(find . $skip \( -name package-lock.json -o -name pnpm-lock.yaml -o -name yarn.lock \) | dirs_of | to_json)
-
-          # .NET: solution folders if any, otherwise project folders.
-          sln=$(find . $skip \( -name '*.sln' -o -name '*.slnx' \) | dirs_of | to_json)
-          if [ "$sln" != "[]" ]; then dotnet="$sln"; else dotnet=$(find . $skip -name '*.csproj' | dirs_of | to_json); fi
-
-          # Rust: one project per Cargo.lock. ESP32 Rust (toolchain channel "esp") is split out.
-          rust_all=$(find . $skip -name Cargo.lock | dirs_of)
-          rust=""; rust_esp=""
-          for d in $rust_all; do
-            if grep -qs 'channel *= *"esp"' "$d/rust-toolchain.toml"; then rust_esp+="$d"$'\n'; else rust+="$d"$'\n'; fi
-          done
-          rust=$(printf '%s' "$rust" | to_json)
-          rust_esp=$(printf '%s' "$rust_esp" | to_json)
-
-          pio=$(find . $skip -name platformio.ini | dirs_of | to_json)
-
-          {
-            echo "node=$node"; echo "dotnet=$dotnet"; echo "rust=$rust"
-            echo "rust_esp=$rust_esp"; echo "pio=$pio"
-          } | tee -a "$GITHUB_OUTPUT"
-
-  secrets:
-    name: secret scan
-    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - name: Scan for passwords and keys (gitleaks)
-        run: docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.24.0 detect --source=/repo --redact --no-banner -v
 
-  node:
-    needs: detect
-    if: needs.detect.outputs.node != '[]'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        dir: ${{ fromJson(needs.detect.outputs.node) }}
-    defaults:
-      run:
-        working-directory: ${{ matrix.dir }}
-    steps:
-      - uses: actions/checkout@v5
+      - name: Find changed projects
+        id: find
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          CHECK_ALL: ${{ inputs.check_all }}
+        run: |
+          set -euo pipefail
+          set -f  # no glob expansion, so the patterns below reach `find` as written
+
+          # The commit to compare with. Empty = check everything.
+          base=""
+          if [ "$CHECK_ALL" != "true" ]; then
+            if [ "$EVENT" = "pull_request" ] && [ -n "$PR_BASE" ]; then
+              base=$(git merge-base "$PR_BASE" HEAD 2>/dev/null || true)
+            elif [ "$EVENT" = "push" ] && [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+                 && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              base="$BEFORE"
+            fi
+          fi
+
+          changed_list="$RUNNER_TEMP/changed.txt"
+          : > "$changed_list"
+          if [ -n "$base" ]; then
+            git diff --name-only "$base" HEAD | grep -v -E '^\.github/|^docs/|\.md$' > "$changed_list" || true
+            echo "Compared with ${base:0:7}: $(wc -l < "$changed_list") changed file(s) outside .github/ and docs."
+          else
+            echo "Nothing to compare with: checking every project."
+          fi
+
+          # Folders to ignore while searching.
+          skip='-not -path */node_modules/* -not -path */target/* -not -path */.git/* -not -path */bin/* -not -path */obj/* -not -path */.pio/* -not -path */archive/*'
+          dirs_of() { while read -r f; do dirname "$f"; done; }
+          # Keeps the project folders (one per line on stdin) that this change touched.
+          only_changed() {
+            while read -r d; do
+              [ -z "$d" ] && continue
+              if [ -z "$base" ]; then echo "$d"; continue; fi
+              p="${d#./}"
+              if [ "$d" = "." ]; then
+                [ -s "$changed_list" ] && echo "$d"
+              elif awk -v p="$p/" 'index($0, p) == 1 { found = 1 } END { exit !found }' "$changed_list"; then
+                echo "$d"
+              fi
+            done
+          }
+          to_line() { sort -u | tr '\n' ' ' | sed 's/ *$//'; }
+
+          # Node: one project per lock file (avoids running workspace members twice).
+          node=$(find . $skip \( -name package-lock.json -o -name pnpm-lock.yaml -o -name yarn.lock \) | dirs_of | only_changed | to_line)
+
+          go=$(find . $skip -name go.mod | dirs_of | only_changed | to_line)
+
+          # .NET: solution folders if any, otherwise project folders.
+          dotnet=$(find . $skip \( -name '*.sln' -o -name '*.slnx' \) | dirs_of | sort -u)
+          [ -z "$dotnet" ] && dotnet=$(find . $skip -name '*.csproj' | dirs_of | sort -u)
+          dotnet=$(printf '%s\n' "$dotnet" | only_changed | to_line)
+
+          # Rust: one project per Cargo.lock. ESP32 Rust (toolchain channel "esp") is split out.
+          rust=""; rust_esp=""
+          for d in $(find . $skip -name Cargo.lock | dirs_of | only_changed | sort -u); do
+            if grep -qs 'channel *= *"esp"' "$d/rust-toolchain.toml"; then rust_esp+="$d "; else rust+="$d "; fi
+          done
+          rust="${rust% }"; rust_esp="${rust_esp% }"
+
+          pio=$(find . $skip -name platformio.ini | dirs_of | only_changed | to_line)
+
+          {
+            echo "base=$base"
+            echo "node=$node"; echo "go=$go"; echo "dotnet=$dotnet"
+            echo "rust=$rust"; echo "rust_esp=$rust_esp"; echo "pio=$pio"
+            # rust-cache wants one "folder -> target" per line.
+            echo "rust_cache<<EOF"
+            for d in $rust $rust_esp; do echo "$d -> target"; done
+            echo "EOF"
+          } | tee -a "$GITHUB_OUTPUT"
+
+          {
+            echo "### Projects checked"
+            echo "| Stack | Folders |"
+            echo "|---|---|"
+            echo "| Node | ${node:-–} |"
+            echo "| Go | ${go:-–} |"
+            echo "| .NET | ${dotnet:-–} |"
+            echo "| Rust | ${rust:-–} |"
+            echo "| ESP32 Rust | ${rust_esp:-–} |"
+            echo "| PlatformIO | ${pio:-–} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Secret scan (gitleaks)
+        env:
+          BASE: ${{ steps.find.outputs.base }}
+        run: |
+          set -euo pipefail
+          range=()
+          [ -n "$BASE" ] && range=(--log-opts="$BASE..HEAD")
+          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.24.0 \
+            detect --source=/repo --redact --no-banner -v "${range[@]}"
+
+      # ---------- Node ----------
       - uses: actions/setup-node@v5
+        if: steps.find.outputs.node != ''
         with:
           node-version: 22
-      - name: Install
+      - name: Node (test, build)
+        if: steps.find.outputs.node != ''
+        env:
+          DIRS: ${{ steps.find.outputs.node }}
         run: |
+          set -euo pipefail
           corepack enable
-          if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile
-          elif [ -f yarn.lock ]; then yarn install --immutable || yarn install --frozen-lockfile
-          else npm ci; fi
-      - name: Lint, typecheck, test, build (whichever scripts exist)
-        run: |
-          pm=npm; [ -f pnpm-lock.yaml ] && pm=pnpm; [ -f yarn.lock ] && pm=yarn
-          has() { node -e "process.exit(require('./package.json').scripts?.['$1'] ? 0 : 1)"; }
-          for s in lint typecheck test build; do
-            if has "$s"; then echo "::group::$s"; CI=true $pm run "$s"; echo "::endgroup::"; fi
+          for d in $DIRS; do
+            echo "::group::$d"
+            (
+              cd "$d"
+              pm=npm; [ -f pnpm-lock.yaml ] && pm=pnpm; [ -f yarn.lock ] && pm=yarn
+              if [ "$pm" = pnpm ]; then pnpm install --frozen-lockfile
+              elif [ "$pm" = yarn ]; then yarn install --immutable || yarn install --frozen-lockfile
+              else npm ci; fi
+              has() { node -e "process.exit(require('./package.json').scripts?.['$1'] ? 0 : 1)"; }
+              if has test; then CI=true $pm run test; fi
+              if has build; then CI=true $pm run build
+              elif has typecheck; then CI=true $pm run typecheck; fi
+            )
+            echo "::endgroup::"
           done
 
-  dotnet:
-    needs: detect
-    if: needs.detect.outputs.dotnet != '[]'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        dir: ${{ fromJson(needs.detect.outputs.dotnet) }}
-    defaults:
-      run:
-        working-directory: ${{ matrix.dir }}
-    steps:
-      - uses: actions/checkout@v5
+      # ---------- Go ----------
+      - name: Pick Go version
+        id: gover
+        if: steps.find.outputs.go != ''
+        env:
+          DIRS: ${{ steps.find.outputs.go }}
+        run: |
+          first="${DIRS%% *}"
+          echo "file=$first/go.mod" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v5
+        if: steps.find.outputs.go != ''
+        with:
+          go-version-file: ${{ steps.gover.outputs.file }}
+          cache: false
+      - name: Go (build)
+        if: steps.find.outputs.go != ''
+        env:
+          DIRS: ${{ steps.find.outputs.go }}
+        run: |
+          set -euo pipefail
+          for d in $DIRS; do
+            echo "::group::$d"
+            (cd "$d" && go build ./...)
+            echo "::endgroup::"
+          done
+
+      # ---------- .NET ----------
       - uses: actions/setup-dotnet@v5
+        if: steps.find.outputs.dotnet != ''
         with:
           dotnet-version: |
             8.0.x
             9.0.x
             10.0.x
-      - run: dotnet restore
-      - run: dotnet build --no-restore -c Release
-      - run: dotnet test --no-build -c Release
+      - name: .NET (restore, build, test)
+        if: steps.find.outputs.dotnet != ''
+        env:
+          DIRS: ${{ steps.find.outputs.dotnet }}
+        run: |
+          set -euo pipefail
+          for d in $DIRS; do
+            echo "::group::$d"
+            (cd "$d" && dotnet restore && dotnet build --no-restore -c Release && dotnet test --no-build -c Release)
+            echo "::endgroup::"
+          done
 
-  rust:
-    needs: detect
-    if: needs.detect.outputs.rust != '[]'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        dir: ${{ fromJson(needs.detect.outputs.rust) }}
-    defaults:
-      run:
-        working-directory: ${{ matrix.dir }}
-    steps:
-      - uses: actions/checkout@v5
+      # ---------- Rust (incl. ESP32 Rust) ----------
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.find.outputs.rust != ''
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ${{ matrix.dir }}
-      - name: Tauri system libraries (only for Tauri apps)
-        run: |
-          conf=$(ls tauri.conf.json src-tauri/tauri.conf.json 2>/dev/null | head -1 || true)
-          if [ -n "$conf" ]; then
-            sudo apt-get update
-            sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libudev-dev
-            # Tauri checks that the frontend build folder exists at compile time.
-            dist=$(jq -r '.build.frontendDist // .build.distDir // empty' "$conf")
-            case "$dist" in http*|"") ;; *) mkdir -p "$(dirname "$conf")/$dist" ;; esac
-          fi
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
-
-  rust-esp:
-    name: rust esp32
-    needs: detect
-    if: needs.detect.outputs.rust_esp != '[]'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        dir: ${{ fromJson(needs.detect.outputs.rust_esp) }}
-    defaults:
-      run:
-        working-directory: ${{ matrix.dir }}
-    steps:
-      - uses: actions/checkout@v5
       - uses: esp-rs/xtensa-toolchain@v1.5
+        if: steps.find.outputs.rust_esp != ''
         with:
-          default: true
+          default: ${{ steps.find.outputs.rust == '' }}
           ldproxy: true
       - uses: Swatinem/rust-cache@v2
+        if: steps.find.outputs.rust != '' || steps.find.outputs.rust_esp != ''
         with:
-          workspaces: ${{ matrix.dir }}
-      - run: cargo build --release
+          workspaces: ${{ steps.find.outputs.rust_cache }}
+      - name: Rust (fmt, clippy, test)
+        if: steps.find.outputs.rust != ''
+        env:
+          DIRS: ${{ steps.find.outputs.rust }}
+        run: |
+          set -euo pipefail
+          apt_done=""
+          for d in $DIRS; do
+            echo "::group::$d"
+            (
+              cd "$d"
+              conf=$(ls tauri.conf.json src-tauri/tauri.conf.json 2>/dev/null | head -1 || true)
+              if [ -n "$conf" ]; then
+                if [ -z "$apt_done" ]; then
+                  sudo apt-get update
+                  sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libudev-dev
+                fi
+                # Tauri checks that the frontend build folder exists at compile time.
+                dist=$(jq -r '.build.frontendDist // .build.distDir // empty' "$conf")
+                case "$dist" in http*|"") ;; *) mkdir -p "$(dirname "$conf")/$dist" ;; esac
+              fi
+              cargo fmt --all -- --check
+              cargo clippy --all-targets -- -D warnings
+              cargo test
+            )
+            # The apt install above ran in a subshell; remember it here.
+            if ls "$d/tauri.conf.json" "$d/src-tauri/tauri.conf.json" >/dev/null 2>&1; then apt_done=1; fi
+            echo "::endgroup::"
+          done
+      - name: ESP32 Rust (build)
+        if: steps.find.outputs.rust_esp != ''
+        env:
+          DIRS: ${{ steps.find.outputs.rust_esp }}
+        run: |
+          set -euo pipefail
+          for d in $DIRS; do
+            echo "::group::$d"
+            (cd "$d" && cargo build --release)
+            echo "::endgroup::"
+          done
 
-  platformio:
-    name: esp32 platformio
-    needs: detect
-    if: needs.detect.outputs.pio != '[]'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        dir: ${{ fromJson(needs.detect.outputs.pio) }}
-    defaults:
-      run:
-        working-directory: ${{ matrix.dir }}
-    steps:
-      - uses: actions/checkout@v5
+      # ---------- PlatformIO (ESP32 C++) ----------
       - uses: actions/cache@v5
+        if: steps.find.outputs.pio != ''
         with:
           path: ~/.platformio
-          key: pio-${{ hashFiles(format('{0}/platformio.ini', matrix.dir)) }}
+          key: pio-${{ hashFiles('**/platformio.ini') }}
+          restore-keys: pio-
       - uses: actions/setup-python@v6
+        if: steps.find.outputs.pio != ''
         with:
           python-version: '3.12'
-      - run: pip install --upgrade platformio
-      # Real secrets files are never in Git; build against the example values instead.
-      - name: Use example secrets
+      - name: PlatformIO (build)
+        if: steps.find.outputs.pio != ''
+        env:
+          DIRS: ${{ steps.find.outputs.pio }}
         run: |
-          find . -name '*.example' -path '*include*' | while read -r f; do
-            [ -f "${f%.example}" ] || cp "$f" "${f%.example}"
+          set -euo pipefail
+          pip install --upgrade platformio
+          for d in $DIRS; do
+            echo "::group::$d"
+            (
+              cd "$d"
+              # Real secrets files are never in Git; build against the example values instead.
+              find . -name '*.example' -path '*include*' | while read -r f; do
+                [ -f "${f%.example}" ] || cp "$f" "${f%.example}"
+              done
+              pio run
+            )
+            echo "::endgroup::"
           done
-      - run: pio run
-
-  ci:
-    name: ci
-    needs: [detect, secrets, node, dotnet, rust, rust-esp, platformio]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - name: All checks passed?
-        run: |
-          echo '${{ toJson(needs) }}' | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          if echo '${{ toJson(needs) }}' | jq -e 'to_entries | any(.value.result == "failure" or .value.result == "cancelled")' > /dev/null; then
-            echo "One or more checks failed."; exit 1
-          fi

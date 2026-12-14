@@ -18,6 +18,13 @@ no passwords, keys, server names or IP addresses.
 
 A repo that has its own copy of a template file uses its own copy instead of the one here.
 
+## What CI checks
+
+`shared-ci.yml` runs as one short job (`ci / ci`) and only checks the projects a push or pull request
+changed: secret scan, then build and tests for each changed Node, Go, .NET, Rust, ESP32 or PlatformIO
+project. Changes to `.github/`, `docs/` and `*.md` check nothing. To check every project, run the repo's
+CI by hand (Actions tab, "Run workflow"). Lint is not run in CI. The job stops after 20 minutes.
+
 ## Changing something
 
 Every repo uses these files from `main` on its next run. So a change here reaches all repos at once:
