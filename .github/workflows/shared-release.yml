@@ -97,6 +97,4 @@ jobs:
     with:
       environment: production
       ref: ${{ github.ref_name }}
-      deploy_path: ${{ inputs.deploy_path }}
-      compose_file: ${{ inputs.compose_file }}
     secrets: inherit

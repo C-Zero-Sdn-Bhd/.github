@@ -1,13 +1,8 @@
-# Shared deploy steps, called by each repo's deploy-staging.yml and by shared-release.yml.
-# Builds the Docker images on GitHub, sends them to the VPS over SSH, then runs `docker compose up`.
-#
-# Setup per repo (Settings > Secrets and variables > Actions):
-#   Secrets:   VPS_HOST, VPS_USER, VPS_SSH_KEY, VPS_PORT (optional, default 22)
-#   Variables: DEPLOY_PATH_STAGING, COMPOSE_FILE_STAGING, DEPLOY_PATH_PRODUCTION, COMPOSE_FILE_PRODUCTION
-# The calling repo passes those variables in as inputs. If they are empty, the deploy is skipped
-# (useful for firmware or libraries).
-# The server folder keeps its own .env file. It is never stored in Git.
-# After each deploy the server is tidied (old images / build cache only, never data). See the step comment.
+# Shared deploy, called by each repo's deploy-staging.yml (staging) and by shared-release.yml (production, v* tag).
+# It runs scripts/deploy.sh from this repo: the SAME script people run by hand when Actions is down, so every app in
+# every repo deploys the same way. Settings are in the app repo: deploy/staging.env and deploy/production.env
+# (no file = no deploy for that environment, e.g. firmware or libraries).
+# Secrets per repo (Settings > Secrets and variables > Actions): VPS_HOST, VPS_USER, VPS_SSH_KEY, VPS_PORT (default 22).
 name: Shared deploy
 
 on:
@@ -31,12 +26,12 @@ on:
         required: true
         type: string
       deploy_path:
-        description: folder on the VPS, e.g. /opt/<project>-prod
+        description: no longer used (deploy/<environment>.env in the repo); kept so old callers still work
         required: false
         type: string
         default: ''
       compose_file:
-        description: compose file in the repo, e.g. docker-compose.prod.yml
+        description: no longer used (deploy/<environment>.env in the repo); kept so old callers still work
         required: false
         type: string
         default: ''
@@ -51,61 +46,31 @@ jobs:
     concurrency:
       group: deploy-${{ inputs.environment }}
       cancel-in-progress: false
-    env:
-      DEPLOY_PATH: ${{ inputs.deploy_path }}
-      COMPOSE_FILE: ${{ inputs.compose_file }}
     steps:
-      - name: Skip if this repo has no deploy set up
-        id: check
-        run: |
-          if [ -z "$DEPLOY_PATH" ] || [ -z "$COMPOSE_FILE" ]; then
-            echo "No deploy settings for ${{ inputs.environment }}. Skipping."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/checkout@v5
-        if: steps.check.outputs.skip != 'true'
         with:
           ref: ${{ inputs.ref }}
 
-      - name: Build images
-        if: steps.check.outputs.skip != 'true'
+      - name: Skip if this repo has no ${{ inputs.environment }} deploy
+        id: check
         run: |
-          set -euo pipefail
-          # env_file entries in the compose file must be optional (required: false) for this step,
-          # because the real .env only exists on the server.
-          docker compose -f "$COMPOSE_FILE" build
-          docker compose -f "$COMPOSE_FILE" config --images | sort -u > images.txt
-          echo "Images:"; cat images.txt
+          if [ ! -f "deploy/${{ inputs.environment }}.env" ]; then
+            echo "No deploy/${{ inputs.environment }}.env in this repo. Skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Send images and start on VPS
+      - name: Get the shared deploy script
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/checkout@v5
+        with:
+          repository: C-Zero-Sdn-Bhd/.github
+          path: .org
+
+      - name: Deploy
         if: steps.check.outputs.skip != 'true'
         env:
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_PORT: ${{ secrets.VPS_PORT }}
-        run: |
-          set -euo pipefail
-          KEY="$RUNNER_TEMP/deploy_key"
-          printf '%s\n' "$VPS_SSH_KEY" > "$KEY"; chmod 600 "$KEY"
-          PORT="${VPS_PORT:-22}"
-          OPTS=(-i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null)
-          TARGET="$VPS_USER@$VPS_HOST"
-
-          ssh "${OPTS[@]}" -p "$PORT" "$TARGET" "mkdir -p '$DEPLOY_PATH'"
-          scp "${OPTS[@]}" -P "$PORT" "$COMPOSE_FILE" "$TARGET:$DEPLOY_PATH/$(basename "$COMPOSE_FILE")"
-          # Only send images that were built here (skip public ones like postgres or redis).
-          built=$(while read -r img; do docker image inspect "$img" >/dev/null 2>&1 && echo "$img"; done < images.txt)
-          if [ -n "$built" ]; then
-            docker save $built | gzip -1 | ssh "${OPTS[@]}" -p "$PORT" "$TARGET" 'gunzip -c | docker load'
-          fi
-          ssh "${OPTS[@]}" -p "$PORT" "$TARGET" \
-            "cd '$DEPLOY_PATH' && docker compose -f '$(basename "$COMPOSE_FILE")' up -d --remove-orphans"
-          # Housekeeping so old images and build cache never pile up (ozone had 44 GB, lb2 14 GB).
-          # Light clean only (nameless images + build cache older than 7 days); old named images are removed by the
-          # weekly root run of docker-cleanup on every server (vps-ssh/docker-cleanup). Never touches data.
-          # Older servers without it fall back to the basic, always-safe prune. A failed clean-up never fails the deploy.
-          ssh "${OPTS[@]}" -p "$PORT" "$TARGET" \
-            "if command -v docker-cleanup >/dev/null; then docker-cleanup --light; else docker image prune -f && docker builder prune -f --filter until=168h; fi" || true
-          rm -f "$KEY"
+        run: bash .org/scripts/deploy.sh "${{ inputs.environment }}" "${{ inputs.ref }}"
