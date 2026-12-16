@@ -7,6 +7,7 @@
 # The calling repo passes those variables in as inputs. If they are empty, the deploy is skipped
 # (useful for firmware or libraries).
 # The server folder keeps its own .env file. It is never stored in Git.
+# After each deploy the server is tidied (old images / build cache only, never data). See the step comment.
 name: Shared deploy
 
 on:
@@ -100,5 +101,11 @@ jobs:
             docker save $built | gzip -1 | ssh "${OPTS[@]}" -p "$PORT" "$TARGET" 'gunzip -c | docker load'
           fi
           ssh "${OPTS[@]}" -p "$PORT" "$TARGET" \
-            "cd '$DEPLOY_PATH' && docker compose -f '$(basename "$COMPOSE_FILE")' up -d --remove-orphans && docker image prune -f"
+            "cd '$DEPLOY_PATH' && docker compose -f '$(basename "$COMPOSE_FILE")' up -d --remove-orphans"
+          # Housekeeping so old images and build cache never pile up (ozone had 44 GB, lb2 14 GB).
+          # Uses the server's docker-cleanup (vps-ssh/docker-cleanup: keeps anything running, anything in a
+          # compose file, anything newer than 30 days and the 3 newest of each image). Never touches data.
+          # Older servers without it fall back to the basic, always-safe prune. A failed clean-up never fails the deploy.
+          ssh "${OPTS[@]}" -p "$PORT" "$TARGET" \
+            "if command -v docker-cleanup >/dev/null; then docker-cleanup; else docker image prune -f && docker builder prune -f --filter until=168h; fi" || true
           rm -f "$KEY"
