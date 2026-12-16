@@ -110,6 +110,7 @@ if check; then
   echo "\$(date '+%F %T') $ENVN $REF ${SHA:0:12} by $WHO OK" >> .deploys.log
   dc ps --format '   {{.Service}}: {{.State}} {{.Status}}'
   command -v docker-cleanup >/dev/null && docker-cleanup --light >/dev/null 2>&1 || true
+  command -v security-watch >/dev/null && security-watch accept apps >/dev/null 2>&1 || true   # new app containers from a deploy are expected
   exit 0
 fi
 echo "--- last logs:"; dc logs --tail 30 2>&1 | tail -60
