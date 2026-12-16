@@ -4,10 +4,16 @@ Shared files for every repo in this organization. This repo is public on purpose
 applies an organization's default templates from a public `.github` repo. Nothing secret goes here:
 no passwords, keys, server names or IP addresses.
 
+**The rules every repo follows: [STANDARD.md](STANDARD.md).** Check all repos against them:
+`python .github/scripts/check-repos.py`.
+
 ## What is here
 
 | File | Used by |
 |---|---|
+| `STANDARD.md` | the company standard: what every repo has and how it deploys |
+| `scripts/deploy.sh` | the one deploy script, run by GitHub Actions or by hand |
+| `scripts/check-repos.py`, `scripts/repos.conf` | checks every repo against the standard; lists every repo and its allowed differences |
 | `pull_request_template.md` | every new pull request, in every repo |
 | `ISSUE_TEMPLATE/` (Bug, Task) | every new issue, in every repo |
 | `CONTRIBUTING.md` | linked from every repo: how we work |

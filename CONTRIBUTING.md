@@ -16,7 +16,7 @@
 4. **Push and open a pull request into `staging`.** Fill in the template. Write `Closes #12` so the issue closes when merged.
 5. **CI runs, the other person reviews.** When CI is green and it is approved, click **Squash and merge**. The branch is deleted by itself.
 6. **The test site updates by itself.** Check it there.
-7. **Go live:** open a pull request from `staging` into `main` and merge it. Repos on the new release setup also need a version tag (`v1.2.0`). See the README.
+7. **Go live:** open a pull request from `staging` into `main`, merge it, then push a version tag (`v1.2.0`). The live site updates to that tag. See the repo's runbook.
 
 Nobody pushes straight to `main` or `staging`, and nobody force pushes, ever. GitHub does not block it on our plan, so this is a team rule. Staging and production only deploy commits that passed CI, so a bad push will not go live, but it skips review.
 
