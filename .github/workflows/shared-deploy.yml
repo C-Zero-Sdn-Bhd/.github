@@ -103,9 +103,9 @@ jobs:
           ssh "${OPTS[@]}" -p "$PORT" "$TARGET" \
             "cd '$DEPLOY_PATH' && docker compose -f '$(basename "$COMPOSE_FILE")' up -d --remove-orphans"
           # Housekeeping so old images and build cache never pile up (ozone had 44 GB, lb2 14 GB).
-          # Uses the server's docker-cleanup (vps-ssh/docker-cleanup: keeps anything running, anything in a
-          # compose file, anything newer than 30 days and the 3 newest of each image). Never touches data.
+          # Light clean only (nameless images + build cache older than 7 days); old named images are removed by the
+          # weekly root run of docker-cleanup on every server (vps-ssh/docker-cleanup). Never touches data.
           # Older servers without it fall back to the basic, always-safe prune. A failed clean-up never fails the deploy.
           ssh "${OPTS[@]}" -p "$PORT" "$TARGET" \
-            "if command -v docker-cleanup >/dev/null; then docker-cleanup; else docker image prune -f && docker builder prune -f --filter until=168h; fi" || true
+            "if command -v docker-cleanup >/dev/null; then docker-cleanup --light; else docker image prune -f && docker builder prune -f --filter until=168h; fi" || true
           rm -f "$KEY"
